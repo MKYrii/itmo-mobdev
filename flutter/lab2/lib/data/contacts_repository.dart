@@ -3,7 +3,6 @@ import 'package:permission_handler/permission_handler.dart' as ph;
 
 import '../models/contact_data.dart';
 
-/// Состояние загрузки контактов — то, что показывает UI
 enum ContactsLoadState {
   initial,
   loading,
@@ -23,7 +22,7 @@ class ContactsRepository {
   Future<void> load() async {
     state = ContactsLoadState.loading;
 
-    // Снова используем permission_handler для контроля разрешений
+    // используем permission_handler для контроля разрешений
     ph.PermissionStatus status = await ph.Permission.contacts.status;
     if (status.isDenied) {
       status = await ph.Permission.contacts.request();
