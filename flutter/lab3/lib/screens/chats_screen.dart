@@ -19,8 +19,10 @@ class _ChatsScreenState extends State<ChatsScreen> {
   final drafts = DraftStore();
   List<String> channels = [];
   String? selected;
+  final chatKeys = <String, GlobalKey<_ChatScreenState>>{};
   bool loading = true;
   String? error;
+  String? refreshError;
 
   @override
   void initState() {
@@ -29,14 +31,22 @@ class _ChatsScreenState extends State<ChatsScreen> {
   }
 
   Future<void> refresh() async {
-    setState(() => loading = true);
+    final hasCachedChannels = channels.isNotEmpty;
+    if (!hasCachedChannels) setState(() => loading = true);
     try {
       channels = await widget.api.channels();
       error = null;
+      refreshError = null;
     } catch (e) {
-      error = e is ApiException && e.kind == 'server'
-          ? 'Сервис временно недоступен'
-          : 'Не удалось связаться с сервером';
+      if (!hasCachedChannels) {
+        error = e is ApiException && e.kind == 'server'
+            ? 'Сервис временно недоступен'
+            : 'Не удалось связаться с сервером';
+      } else {
+        refreshError = e is ApiException && e.kind == 'server'
+            ? 'Сервис временно недоступен'
+            : 'Нет сети: список каналов не обновлён';
+      }
     } finally {
       if (mounted) setState(() => loading = false);
     }
@@ -53,7 +63,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
         .of(c)
         .size
         .width > 700;
-    final list = loading
+    final channelList = loading
         ? const Center(child: CircularProgressIndicator())
         : error != null
         ? Center(
@@ -83,6 +93,25 @@ class _ChatsScreenState extends State<ChatsScreen> {
             .toList(),
       ),
     );
+    final list = refreshError == null || channels.isEmpty
+        ? channelList
+        : Column(
+            children: [
+              MaterialBanner(
+                content: Text(
+                  refreshError!,
+                  style: TextStyle(color: Theme.of(c).colorScheme.error),
+                ),
+                actions: [
+                  TextButton(
+                    onPressed: refresh,
+                    child: const Text('Повторить'),
+                  ),
+                ],
+              ),
+              Expanded(child: channelList),
+            ],
+          );
     return Scaffold(
       appBar: AppBar(
         leading: !wide && selected != null
@@ -106,7 +135,10 @@ class _ChatsScreenState extends State<ChatsScreen> {
             child: selected == null
                 ? const Center(child: Text('Выберите чат'))
                 : ChatScreen(
-              key: ValueKey(selected),
+              key: chatKeys.putIfAbsent(
+                selected!,
+                () => GlobalKey<_ChatScreenState>(),
+              ),
               api: widget.api,
               channel: selected!,
               drafts: drafts,
@@ -118,7 +150,10 @@ class _ChatsScreenState extends State<ChatsScreen> {
           : selected == null
           ? list
           : ChatScreen(
-        key: ValueKey(selected),
+        key: chatKeys.putIfAbsent(
+          selected!,
+          () => GlobalKey<_ChatScreenState>(),
+        ),
         api: widget.api,
         channel: selected!,
         drafts: drafts,
@@ -155,6 +190,9 @@ class _ChatScreenState extends State<ChatScreen> {
       loadingOlder = false;
   String? error;
   String user = '';
+  final scrollController = ScrollController();
+  bool requestInProgress = false;
+  bool hasOlder = true;
 
   @override
   void initState() {
@@ -164,32 +202,68 @@ class _ChatScreenState extends State<ChatScreen> {
   }
 
   Future<void> _initDraft() async {
-    user = await widget.api.storage.read(key: 'user') ?? '';
-    input = TextEditingController(
-      text: await widget.drafts.read(user, widget.channel),
+    final restoredUser = await widget.api.storage.read(key: 'user') ?? '';
+    final restoredDraft = await widget.drafts.read(
+      restoredUser,
+      widget.channel,
     );
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    user = restoredUser;
+    input = TextEditingController(text: restoredDraft);
+    setState(() {});
     input?.addListener(
           () => widget.drafts.write(user, widget.channel, input!.text),
     );
   }
 
   Future<void> load({bool older = false}) async {
+    if (requestInProgress) return;
+    requestInProgress = true;
+    final wasAtBottom = !scrollController.hasClients ||
+        scrollController.position.extentAfter < 80;
+    final wasEmpty = messages.isEmpty;
     try {
-      final ids = messages.map((e) => int.tryParse(e.id) ?? 0).toList();
-      final cursor = ids.isEmpty ? null : ids.reduce((a, b) => a < b ? a : b);
+      final numericIds = messages
+          .map((message) => int.tryParse(message.id))
+          .whereType<int>()
+          .toList();
+      final cursor = numericIds.isEmpty
+          ? null
+          : numericIds.reduce((a, b) => a < b ? a : b);
       final m = await widget.api.messages(
           widget.channel, before: older ? cursor : null);
-
-      messages = [...m.where((e) => !ids.contains(e.id)), ...messages];
+      if (older) {
+        if (m.length < 20) hasOlder = false;
+      } else {
+        hasOlder = m.length == 20;
+      }
+      final byId = <String, Message>{
+        for (final message in messages) message.id: message,
+      };
+      for (final message in m) {
+        byId.putIfAbsent(message.id, () => message);
+      }
+      messages = byId.values.toList()
+        ..sort((a, b) =>
+            (int.tryParse(a.id) ?? 0).compareTo(int.tryParse(b.id) ?? 0));
       error = null;
     } catch (e) {
-      error = 'Не удалось загрузить сообщения';
+      error = e is ApiException && e.kind == 'server'
+          ? 'Сервис временно недоступен'
+          : 'Нет сети: не удалось загрузить сообщения';
     } finally {
+      requestInProgress = false;
       if (mounted) setState(() {
         loading = false;
         loadingOlder = false;
       });
+      if (mounted && !older && (wasEmpty || wasAtBottom)) {
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (scrollController.hasClients) {
+            scrollController.jumpTo(scrollController.position.maxScrollExtent);
+          }
+        });
+      }
     }
   }
 
@@ -198,7 +272,7 @@ class _ChatScreenState extends State<ChatScreen> {
         .text
         .trim()
         .isEmpty) return;
-    final text = input!.text;
+    final text = input!.text.trim();
     setState(() => sending = true);
     final localId = 'local-${DateTime
         .now()
@@ -208,48 +282,67 @@ class _ChatScreenState extends State<ChatScreen> {
       pending[localId] = 'Отправляется';
       messages = [
         ...messages,
-        Message(id: localId, from: user, text: text.trim()),
+        Message(id: localId, from: user, text: text),
       ];
     });
     try {
-      await widget.api.send(widget.channel, text.trim());
+      await widget.api.send(widget.channel, text);
       pending[localId] = 'Отправлено';
-      input!.clear();
-      await widget.drafts.clear(user, widget.channel);
+      if (input!.text == text) {
+        input!.clear();
+        await widget.drafts.clear(user, widget.channel);
+      }
       messages.removeWhere((m) => m.id == localId);
       await load();
-    } catch (_) {
+    } catch (e) {
       pending[localId] = 'Не удалось подтвердить отправку';
+      error = e is ApiException && e.kind == 'server'
+          ? 'Сервис временно недоступен. Сообщение могло быть доставлено.'
+          : 'Нет сети или сервер не подтвердил отправку. Текст сохранён; сообщение могло быть доставлено.';
     } finally {
       if (mounted) setState(() => sending = false);
     }
   }
 
   Future<void> retry(Message message) async {
-    final ok = await showDialog<bool>(
+    final action = await showDialog<String>(
       context: context,
       builder: (c) =>
           AlertDialog(
             title: const Text('Повторить отправку?'),
             content: const Text('Сообщение могло быть доставлено серверу.'),
             actions: [
-              TextButton(onPressed: () => Navigator.pop(c, false),
+              TextButton(onPressed: () => Navigator.pop(c, 'cancel'),
                   child: const Text('Отмена')),
-              FilledButton(onPressed: () => Navigator.pop(c, true),
+              TextButton(onPressed: () => Navigator.pop(c, 'edit'),
+                  child: const Text('Вернуть в редактор')),
+              FilledButton(onPressed: () => Navigator.pop(c, 'retry'),
                   child: const Text('Повторить')),
             ],
           ),
     );
-    if (ok != true) return;
+    if (action == 'edit') {
+      input?.text = message.text ?? '';
+      setState(() => messages.removeWhere((item) => item.id == message.id));
+      return;
+    }
+    if (action != 'retry') return;
     pending[message.id] = 'Отправляется';
     setState(() {});
     try {
       await widget.api.send(widget.channel, message.text ?? '');
       pending[message.id] = 'Отправлено';
+      if (input?.text == message.text) {
+        input!.clear();
+        await widget.drafts.clear(user, widget.channel);
+      }
       messages.removeWhere((m) => m.id == message.id);
       await load();
-    } catch (_) {
+    } catch (e) {
       pending[message.id] = 'Не удалось подтвердить отправку';
+      error = e is ApiException && e.kind == 'server'
+          ? 'Сервис временно недоступен. Сообщение могло быть доставлено.'
+          : 'Нет сети или сервер не подтвердил отправку. Сообщение могло быть доставлено.';
     }
     if (mounted) setState(() {});
   }
@@ -281,9 +374,22 @@ class _ChatScreenState extends State<ChatScreen> {
               )
                   : Column(
                 children: [
-                  if (messages.isNotEmpty)
+                  if (error != null && messages.isNotEmpty)
+                    MaterialBanner(
+                      content: Text(
+                        error!,
+                        style: TextStyle(color: Theme.of(c).colorScheme.error),
+                      ),
+                      actions: [
+                        TextButton(
+                          onPressed: load,
+                          child: const Text('Повторить'),
+                        ),
+                      ],
+                    ),
+                  if (messages.isNotEmpty && hasOlder)
                     TextButton(
-                      onPressed: loadingOlder ? null : () {
+                      onPressed: loadingOlder || requestInProgress ? null : () {
                         setState(() => loadingOlder = true);
                         load(older: true);
                       },
@@ -293,7 +399,7 @@ class _ChatScreenState extends State<ChatScreen> {
                   Expanded(child: RefreshIndicator(
                       onRefresh: load,
                       child: ListView(
-                        reverse: true,
+                        controller: scrollController,
                         children: messages
                             .map(
                               (m) =>
@@ -357,4 +463,11 @@ class _ChatScreenState extends State<ChatScreen> {
           ],
         ),
       );
+
+  @override
+  void dispose() {
+    input?.dispose();
+    scrollController.dispose();
+    super.dispose();
+  }
 }

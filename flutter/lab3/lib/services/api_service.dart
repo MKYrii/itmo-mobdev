@@ -70,10 +70,11 @@ class ApiService {
   }
 
   Future<List<Message>> messages(String channel, {int? before}) async {
-    final cursor = before == null ? '' : '&lastKnownId=$before';
-    final r = await _get(
-      '/channel/${Uri.encodeComponent(channel)}?limit=20&reverse=true$cursor',
-    );
+    final query = <String, String>{'limit': '20', 'reverse': 'true'};
+    if (before != null) query['lastKnownId'] = '$before';
+    final uri = Uri.parse('$baseUrl/channel/${Uri.encodeComponent(channel)}')
+        .replace(queryParameters: query);
+    final r = await _getUri(uri);
     return (jsonDecode(r.body) as List)
         .map((e) => Message.fromJson(e))
         .toList();
@@ -95,20 +96,28 @@ class ApiService {
       body: jsonEncode(body),
     );
     _logResponse(r);
-    if (r.statusCode == 401) throw const ApiException('auth');
+    if (r.statusCode == 401 || r.statusCode == 403) {
+      throw const ApiException('auth');
+    }
+    if (r.statusCode >= 500) throw const ApiException('server');
     if (r.statusCode < 200 || r.statusCode >= 300)
       throw const ApiException('network');
   }
 
   Future<http.Response> _get(String path) async {
-    final url = Uri.parse('$baseUrl$path');
+    return _getUri(Uri.parse('$baseUrl$path'));
+  }
+
+  Future<http.Response> _getUri(Uri url) async {
     _logRequest('GET', url, headers: {'X-Auth-Token': '<redacted>'});
     final r = await http.get(
       url,
       headers: {'X-Auth-Token': token!},
     );
     _logResponse(r);
-    if (r.statusCode == 401) throw const ApiException('auth');
+    if (r.statusCode == 401 || r.statusCode == 403) {
+      throw const ApiException('auth');
+    }
     if (r.statusCode >= 500) throw const ApiException('server');
     if (r.statusCode < 200 || r.statusCode >= 300)
       throw const ApiException('network');
