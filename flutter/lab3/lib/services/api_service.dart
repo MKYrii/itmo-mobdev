@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 import 'package:flutter/foundation.dart';
 
 import '../models/message.dart';
+import 'cache_store.dart';
 
 class ApiException implements Exception {
   final String kind;
@@ -15,10 +16,12 @@ class ApiException implements Exception {
 class ApiService {
   static const baseUrl = 'https://faerytea.name';
   final FlutterSecureStorage storage;
+  final CacheStore cache;
   String? token;
 
-  ApiService({FlutterSecureStorage? storage})
-      : storage = storage ?? const FlutterSecureStorage();
+  ApiService({FlutterSecureStorage? storage, CacheStore? cache})
+    : storage = storage ?? const FlutterSecureStorage(),
+      cache = cache ?? CacheStore();
 
   Future<void> restore() async {
     token = await storage.read(key: 'token');
@@ -42,8 +45,9 @@ class ApiService {
 
     final rawToken = r.body.trim();
     if (rawToken.isEmpty) throw const ApiException('network');
-    token =
-    rawToken.startsWith('"') ? jsonDecode(rawToken) as String : rawToken;
+    token = rawToken.startsWith('"')
+        ? jsonDecode(rawToken) as String
+        : rawToken;
     await storage.write(key: 'token', value: token);
     await storage.write(key: 'user', value: name);
   }
@@ -53,10 +57,7 @@ class ApiService {
       try {
         final url = Uri.parse('$baseUrl/logout');
         _logRequest('POST', url, headers: {'X-Auth-Token': '<redacted>'});
-        final r = await http.post(
-          url,
-          headers: {'X-Auth-Token': token!},
-        );
+        final r = await http.post(url, headers: {'X-Auth-Token': token!});
         _logResponse(r);
       } catch (_) {}
     }
@@ -66,11 +67,24 @@ class ApiService {
 
   Future<List<String>> channels() async {
     final r = await _get('/channels');
-    return (jsonDecode(r.body) as List).cast<String>();
+    final result = (jsonDecode(r.body) as List).cast<String>();
+    await cache.saveChannels(result);
+    return result;
   }
 
-  Future<List<Message>> messages(String channel, {int? before}) async {
-    final query = <String, String>{'limit': '20', 'reverse': 'true'};
+  Future<List<String>> cachedChannels() => cache.readChannels();
+
+  Future<List<Message>?> cachedMessages(String channel) =>
+      cache.readMessages(channel);
+
+  Future<void> saveMessages(String channel, List<Message> messages) =>
+      cache.saveMessages(channel, messages);
+
+  Future<http.Response> image(String path, {bool thumbnail = false}) =>
+      _getUri(Uri.parse('$baseUrl/${thumbnail ? 'thumb' : 'img'}/$path'));
+
+  Future<List<Message>> messages(String channel, {int? before, bool forward = false}) async {
+    final query = <String, String>{'limit': '20', 'reverse': (!forward).toString()};
     if (before != null) query['lastKnownId'] = '$before';
     final uri = Uri.parse('$baseUrl/channel/${Uri.encodeComponent(channel)}')
         .replace(queryParameters: query);
@@ -86,10 +100,16 @@ class ApiService {
     final body = {
       'from': user,
       'to': channel,
-      'data': {'Text': {'text': text}},
+      'data': {
+        'Text': {'text': text},
+      },
     };
     _logRequest(
-        'POST', url, headers: {'X-Auth-Token': '<redacted>'}, body: body);
+      'POST',
+      url,
+      headers: {'X-Auth-Token': '<redacted>'},
+      body: body,
+    );
     final r = await http.post(
       url,
       headers: {'Content-Type': 'application/json', 'X-Auth-Token': token!},
@@ -110,10 +130,7 @@ class ApiService {
 
   Future<http.Response> _getUri(Uri url) async {
     _logRequest('GET', url, headers: {'X-Auth-Token': '<redacted>'});
-    final r = await http.get(
-      url,
-      headers: {'X-Auth-Token': token!},
-    );
+    final r = await http.get(url, headers: {'X-Auth-Token': token!});
     _logResponse(r);
     if (r.statusCode == 401 || r.statusCode == 403) {
       throw const ApiException('auth');
@@ -124,15 +141,22 @@ class ApiService {
     return r;
   }
 
-  void _logRequest(String method, Uri url,
-      {Map<String, String>? headers, Object? body}) {
-    debugPrint('[API] $method $url'
-        '${headers == null ? '' : ' headers=${jsonEncode(headers)}'}'
-        '${body == null ? '' : ' body=${jsonEncode(body)}'}');
+  void _logRequest(
+    String method,
+    Uri url, {
+    Map<String, String>? headers,
+    Object? body,
+  }) {
+    debugPrint(
+      '[API] $method $url'
+      '${headers == null ? '' : ' headers=${jsonEncode(headers)}'}'
+      '${body == null ? '' : ' body=${jsonEncode(body)}'}',
+    );
   }
 
   void _logResponse(http.Response response) {
     debugPrint(
-        '[API] response ${response.statusCode} ${response.request?.url}');
+      '[API] response ${response.statusCode} ${response.request?.url}',
+    );
   }
 }

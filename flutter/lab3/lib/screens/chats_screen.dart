@@ -1,21 +1,28 @@
 import 'package:flutter/material.dart';
+import 'dart:typed_data';
+import 'dart:async';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import '../services/api_service.dart';
 import '../services/draft_store.dart';
 import '../models/message.dart';
 import '../widgets/image_screen.dart';
+import '../services/notification_service.dart';
 
 class ChatsScreen extends StatefulWidget {
   final ApiService api;
   final VoidCallback onLogout;
+  final String? initialChannel;
+  final int channelOpenEvent;
+  final NotificationService? notifications;
 
-  const ChatsScreen({super.key, required this.api, required this.onLogout});
+  const ChatsScreen({super.key, required this.api, required this.onLogout, this.initialChannel, this.channelOpenEvent = 0, this.notifications});
 
   @override
   State<ChatsScreen> createState() => _ChatsScreenState();
 }
 
-class _ChatsScreenState extends State<ChatsScreen> {
+class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
   final drafts = DraftStore();
   List<String> channels = [];
   String? selected;
@@ -23,11 +30,76 @@ class _ChatsScreenState extends State<ChatsScreen> {
   bool loading = true;
   String? error;
   String? refreshError;
+  Timer? pollTimer;
+  bool polling = false;
+  bool notificationsEnabled = false;
+
+  @override
+  void didUpdateWidget(covariant ChatsScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.initialChannel != null && (widget.initialChannel != oldWidget.initialChannel || widget.channelOpenEvent != oldWidget.channelOpenEvent)) {
+      setState(() => selected = widget.initialChannel);
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _restoreChannels();
     refresh();
+    pollTimer = Timer.periodic(const Duration(seconds: 30), (_) => _checkNewMessages());
+    _enableNotifications();
+  }
+
+  Future<void> _enableNotifications() async {
+    final service = widget.notifications;
+    if (service == null) return;
+    if (await service.enabled) { notificationsEnabled = true; return; }
+    await service.requestPermission();
+    notificationsEnabled = await service.enabled;
+  }
+
+  Future<void> _restoreChannels() async {
+    final cached = await widget.api.cachedChannels();
+    channels = cached;
+    if (widget.initialChannel != null && cached.contains(widget.initialChannel)) selected = widget.initialChannel;
+    if (mounted && channels.isNotEmpty) setState(() { loading = false; error = null; });
+  }
+
+  Future<void> _checkNewMessages() async {
+    if (polling || channels.isEmpty) return;
+    polling = true;
+    final prefs = await SharedPreferences.getInstance();
+    final username = await widget.api.storage.read(key: 'user') ?? '';
+    final current = selected;
+    try {
+      for (final channel in channels) {
+        try {
+        final key = 'notify_last_${username}_$channel';
+        final old = prefs.getInt(key);
+        if (old == null) {
+          final cached = await widget.api.cachedMessages(channel);
+          final cachedIds = cached?.map((m) => int.tryParse(m.id) ?? 0).toList() ?? [];
+          if (cachedIds.isNotEmpty) await prefs.setInt(key, cachedIds.reduce((a, b) => a > b ? a : b));
+        }
+        final latest = await widget.api.messages(channel);
+        if (latest.isEmpty) continue;
+        final newest = latest.map((m) => int.tryParse(m.id) ?? 0).reduce((a, b) => a > b ? a : b);
+        final baseline = prefs.getInt(key);
+        if (baseline == null) { await prefs.setInt(key, newest); continue; }
+        final fresh = latest.where((m) => (int.tryParse(m.id) ?? 0) > baseline && m.from != username).toList();
+        if (fresh.isNotEmpty && channel == current) {
+          chatKeys[channel]?.currentState?.load();
+        } else if (fresh.isNotEmpty && channel != current) {
+          if (notificationsEnabled) await widget.notifications?.show(channel, fresh.length);
+        }
+        await prefs.setInt(key, newest);
+        } catch (_) {}
+      }
+    } finally {
+    polling = false;
+    }
   }
 
   Future<void> refresh() async {
@@ -35,10 +107,14 @@ class _ChatsScreenState extends State<ChatsScreen> {
     if (!hasCachedChannels) setState(() => loading = true);
     try {
       channels = await widget.api.channels();
+      if (widget.initialChannel != null && channels.contains(widget.initialChannel)) {
+        selected = widget.initialChannel;
+      }
       error = null;
       refreshError = null;
+      _checkNewMessages();
     } catch (e) {
-      if (!hasCachedChannels) {
+      if (channels.isEmpty) {
         error = e is ApiException && e.kind == 'server'
             ? 'Сервис временно недоступен'
             : 'Не удалось связаться с сервером';
@@ -53,8 +129,21 @@ class _ChatsScreenState extends State<ChatsScreen> {
   }
 
   Future<void> logout() async {
+    pollTimer?.cancel();
     await widget.api.logout();
     widget.onLogout();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _checkNewMessages();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    pollTimer?.cancel();
+    super.dispose();
   }
 
   @override
@@ -193,12 +282,24 @@ class _ChatScreenState extends State<ChatScreen> {
   final scrollController = ScrollController();
   bool requestInProgress = false;
   bool hasOlder = true;
+  bool cacheLoaded = false;
+  bool serverLoaded = false;
 
   @override
   void initState() {
     super.initState();
+    _restoreMessages();
     load();
     _initDraft();
+  }
+
+  Future<void> _restoreMessages() async {
+    final cached = await widget.api.cachedMessages(widget.channel);
+    if (!mounted) return;
+    setState(() {
+      cacheLoaded = cached != null;
+      if (cached != null && !serverLoaded) { messages = cached; loading = false; hasOlder = cached.isNotEmpty; }
+    });
   }
 
   Future<void> _initDraft() async {
@@ -246,11 +347,14 @@ class _ChatScreenState extends State<ChatScreen> {
       messages = byId.values.toList()
         ..sort((a, b) =>
             (int.tryParse(a.id) ?? 0).compareTo(int.tryParse(b.id) ?? 0));
+      await widget.api.saveMessages(widget.channel, messages);
+      serverLoaded = true;
       error = null;
     } catch (e) {
       error = e is ApiException && e.kind == 'server'
           ? 'Сервис временно недоступен'
           : 'Нет сети: не удалось загрузить сообщения';
+      if (!cacheLoaded && messages.isEmpty) error = 'Этот чат ещё не загружен';
     } finally {
       requestInProgress = false;
       if (mounted) setState(() {
@@ -374,10 +478,15 @@ class _ChatScreenState extends State<ChatScreen> {
               )
                   : Column(
                 children: [
+                  if (cacheLoaded && error == null)
+                    const Padding(
+                      padding: EdgeInsets.all(4),
+                      child: Text('Сохранено на устройстве: до 500 сообщений; изображения — до 20 МБ', style: TextStyle(fontSize: 11)),
+                    ),
                   if (error != null && messages.isNotEmpty)
                     MaterialBanner(
                       content: Text(
-                        error!,
+                        'Сохранённые данные. ${error!}',
                         style: TextStyle(color: Theme.of(c).colorScheme.error),
                       ),
                       actions: [
@@ -410,24 +519,7 @@ class _ChatScreenState extends State<ChatScreen> {
                                 title: m.text != null
                                     ? Text(m.text!)
                                     : m.image != null
-                                    ? GestureDetector(
-                                  onTap: () =>
-                                      Navigator.push(
-                                        c,
-                                        MaterialPageRoute(
-                                          builder: (_) =>
-                                              ImageScreen(
-                                                url:
-                                                '${ApiService.baseUrl}/img/${m
-                                                    .image}',
-                                              ),
-                                        ),
-                                      ),
-                                  child: Image.network(
-                                    '${ApiService.baseUrl}/thumb/${m.image}',
-                                    height: 100,
-                                  ),
-                                )
+                                    ? _ImageMessage(api: widget.api, image: m.image!)
                                     : const SizedBox(),
                                 subtitle: Text('${m.from}${pending[m.id] == null
                                     ? ''
@@ -470,4 +562,34 @@ class _ChatScreenState extends State<ChatScreen> {
     scrollController.dispose();
     super.dispose();
   }
+}
+
+class _ImageMessage extends StatefulWidget {
+  final ApiService api;
+  final String image;
+  const _ImageMessage({required this.api, required this.image});
+  @override
+  State<_ImageMessage> createState() => _ImageMessageState();
+}
+
+class _ImageMessageState extends State<_ImageMessage> {
+  Uint8List? bytes;
+  @override
+  void initState() { super.initState(); _load(); }
+  Future<void> _load() async {
+    final cached = await widget.api.cache.readImage(widget.image);
+    if (cached != null && mounted) setState(() => bytes = cached);
+    try {
+      final response = await widget.api.image(widget.image, thumbnail: true);
+      await widget.api.cache.saveImage(widget.image, response.bodyBytes);
+      if (mounted) setState(() => bytes = response.bodyBytes);
+    } catch (_) {}
+  }
+  @override
+  Widget build(BuildContext context) => bytes == null
+      ? const SizedBox(height: 100, child: Center(child: Icon(Icons.image)))
+      : GestureDetector(
+          onTap: () => Navigator.push(context, MaterialPageRoute(
+            builder: (_) => ImageScreen(api: widget.api, image: widget.image))),
+          child: Image.memory(bytes!, height: 100));
 }

@@ -11,4 +11,9 @@ class Message {
       image: (data['Image'] as Map?)?['link'] as String?,
     );
   }
+  Map<String, dynamic> toJson() => {
+    'id': id, 'from': from, 'data': text != null
+        ? {'Text': {'text': text}}
+        : {'Image': {'link': image}},
+  };
 }
