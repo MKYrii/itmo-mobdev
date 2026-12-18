@@ -33,6 +33,11 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
   Timer? pollTimer;
   bool polling = false;
   bool notificationsEnabled = false;
+  final unreadCounts = <String, int>{};
+  final mutedChannels = <String>{};
+  final chatAtBottom = <String, bool>{};
+  final unreadMessageIds = <String, Set<String>>{};
+  String username = '';
 
   @override
   void didUpdateWidget(covariant ChatsScreen oldWidget) {
@@ -50,6 +55,46 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
     refresh();
     pollTimer = Timer.periodic(const Duration(seconds: 30), (_) => _checkNewMessages());
     _enableNotifications();
+    _loadChannelState();
+  }
+
+  String _readKey(String channel) => 'read_${username}_$channel';
+  String _muteKey(String channel) => 'mute_${username}_$channel';
+  String _unreadKey(String channel) => 'unread_${username}_$channel';
+  String _unreadIdsKey(String channel) => 'unread_ids_${username}_$channel';
+
+  Future<void> _loadChannelState() async {
+    username = await widget.api.storage.read(key: 'user') ?? '';
+    if (channels.isEmpty) return;
+    final prefs = await SharedPreferences.getInstance();
+    for (final channel in channels) {
+      if (prefs.getBool(_muteKey(channel)) ?? false) mutedChannels.add(channel);
+      unreadCounts[channel] = prefs.getInt(_unreadKey(channel)) ?? 0;
+      unreadMessageIds[channel] =
+          (prefs.getStringList(_unreadIdsKey(channel)) ?? []).toSet();
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _setMuted(String channel, bool muted) async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setBool(_muteKey(channel), muted);
+    if (!mounted) return;
+    setState(() {
+      if (muted) { mutedChannels.add(channel); } else { mutedChannels.remove(channel); }
+    });
+  }
+
+  Future<void> _markRead(String channel, int messageId) async {
+    final prefs = await SharedPreferences.getInstance();
+    final key = _readKey(channel);
+    final old = prefs.getInt(key) ?? 0;
+    if (messageId > old) await prefs.setInt(key, messageId);
+    await prefs.setInt(_unreadKey(channel), 0);
+    unreadMessageIds[channel]?.clear();
+    await prefs.setStringList(_unreadIdsKey(channel), []);
+    if (!mounted) return;
+    setState(() => unreadCounts[channel] = 0);
   }
 
   Future<void> _enableNotifications() async {
@@ -64,6 +109,7 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
     final cached = await widget.api.cachedChannels();
     channels = cached;
     if (widget.initialChannel != null && cached.contains(widget.initialChannel)) selected = widget.initialChannel;
+    await _loadChannelState();
     if (mounted && channels.isNotEmpty) setState(() { loading = false; error = null; });
   }
 
@@ -83,18 +129,36 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
           final cachedIds = cached?.map((m) => int.tryParse(m.id) ?? 0).toList() ?? [];
           if (cachedIds.isNotEmpty) await prefs.setInt(key, cachedIds.reduce((a, b) => a > b ? a : b));
         }
-        final latest = await widget.api.messages(channel);
+        final latest = old == null
+            ? await widget.api.messages(channel)
+            : await widget.api.newMessages(channel, old);
         if (latest.isEmpty) continue;
         final newest = latest.map((m) => int.tryParse(m.id) ?? 0).reduce((a, b) => a > b ? a : b);
         final baseline = prefs.getInt(key);
         if (baseline == null) { await prefs.setInt(key, newest); continue; }
-        final fresh = latest.where((m) => (int.tryParse(m.id) ?? 0) > baseline && m.from != username).toList();
+        final newMessages = latest.where((m) => (int.tryParse(m.id) ?? 0) > baseline).toList();
+        final fresh = newMessages.where((m) => m.from != username).toList();
+        final knownIds = unreadMessageIds.putIfAbsent(channel, () => <String>{});
+        final addedUnread = fresh.where((message) =>
+            !knownIds.contains(message.id) && knownIds.add(message.id)).length;
+        final previousUnread = prefs.getInt(_unreadKey(channel)) ?? 0;
+        final isOpenAtEnd = channel == current &&
+            (chatAtBottom[channel] ?? (previousUnread == 0));
+        unreadCounts[channel] = isOpenAtEnd
+            ? 0
+            : previousUnread + addedUnread;
+        await prefs.setInt(_unreadKey(channel), unreadCounts[channel]!);
+        await prefs.setStringList(_unreadIdsKey(channel), knownIds.toList());
         if (fresh.isNotEmpty && channel == current) {
           chatKeys[channel]?.currentState?.load();
         } else if (fresh.isNotEmpty && channel != current) {
-          if (notificationsEnabled) await widget.notifications?.show(channel, fresh.length);
+          if (notificationsEnabled && !mutedChannels.contains(channel)) await widget.notifications?.show(channel, fresh.length);
         }
-        await prefs.setInt(key, newest);
+        if (newMessages.isNotEmpty) {
+          final newestNew = newMessages.map((m) => int.tryParse(m.id) ?? 0).reduce((a, b) => a > b ? a : b);
+          await prefs.setInt(key, newestNew);
+        }
+        if (mounted) setState(() {});
         } catch (_) {}
       }
     } finally {
@@ -107,6 +171,7 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
     if (!hasCachedChannels) setState(() => loading = true);
     try {
       channels = await widget.api.channels();
+      await _loadChannelState();
       if (widget.initialChannel != null && channels.contains(widget.initialChannel)) {
         selected = widget.initialChannel;
       }
@@ -174,8 +239,12 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
               (x) =>
               ListTile(
                 selected: x == selected,
-                title: Text(x),
+                title: Row(children: [Expanded(child: Text(x)), if ((unreadCounts[x] ?? 0) > 0) CircleAvatar(radius: 12, child: Text('${unreadCounts[x]}', style: const TextStyle(fontSize: 11)))]),
                 leading: const Icon(Icons.tag),
+                trailing: PopupMenuButton<String>(
+                  onSelected: (value) => _setMuted(x, value == 'mute'),
+                  itemBuilder: (_) => [PopupMenuItem(value: mutedChannels.contains(x) ? 'unmute' : 'mute', child: Text(mutedChannels.contains(x) ? 'Включить уведомления' : 'Тихий режим'))],
+                ),
                 onTap: () => setState(() => selected = x),
               ),
         )
@@ -231,6 +300,9 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
               api: widget.api,
               channel: selected!,
               drafts: drafts,
+              onRead: (id) => _markRead(selected!, id),
+              unreadCount: unreadCounts[selected!] ?? 0,
+              onBottomChanged: (value) => chatAtBottom[selected!] = value,
               onBack: () => setState(() => selected = null),
             ),
           ),
@@ -246,6 +318,9 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
         api: widget.api,
         channel: selected!,
         drafts: drafts,
+        onRead: (id) => _markRead(selected!, id),
+        unreadCount: unreadCounts[selected!] ?? 0,
+        onBottomChanged: (value) => chatAtBottom[selected!] = value,
         onBack: () => setState(() => selected = null),
       ),
     );
@@ -257,6 +332,9 @@ class ChatScreen extends StatefulWidget {
   final String channel;
   final DraftStore drafts;
   final VoidCallback onBack;
+  final ValueChanged<int> onRead;
+  final ValueChanged<bool> onBottomChanged;
+  final int unreadCount;
 
   const ChatScreen({
     super.key,
@@ -264,6 +342,9 @@ class ChatScreen extends StatefulWidget {
     required this.channel,
     required this.drafts,
     required this.onBack,
+    required this.onRead,
+    required this.onBottomChanged,
+    required this.unreadCount,
   });
 
   @override
@@ -284,10 +365,23 @@ class _ChatScreenState extends State<ChatScreen> {
   bool hasOlder = true;
   bool cacheLoaded = false;
   bool serverLoaded = false;
+  int? readThroughId;
+  bool showNewMessages = false;
+  bool _wasAtBottom = true;
+  bool get isAtBottom => _wasAtBottom;
+
+  @override
+  void didUpdateWidget(covariant ChatScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.unreadCount > 0 && !_wasAtBottom && !showNewMessages) {
+      setState(() => showNewMessages = true);
+    }
+  }
 
   @override
   void initState() {
     super.initState();
+    scrollController.addListener(_onScroll);
     _restoreMessages();
     load();
     _initDraft();
@@ -300,6 +394,7 @@ class _ChatScreenState extends State<ChatScreen> {
       cacheLoaded = cached != null;
       if (cached != null && !serverLoaded) { messages = cached; loading = false; hasOlder = cached.isNotEmpty; }
     });
+    _updateReadState();
   }
 
   Future<void> _initDraft() async {
@@ -322,6 +417,7 @@ class _ChatScreenState extends State<ChatScreen> {
     requestInProgress = true;
     final wasAtBottom = !scrollController.hasClients ||
         scrollController.position.extentAfter < 80;
+    _wasAtBottom = wasAtBottom;
     final wasEmpty = messages.isEmpty;
     try {
       final numericIds = messages
@@ -341,6 +437,7 @@ class _ChatScreenState extends State<ChatScreen> {
       final byId = <String, Message>{
         for (final message in messages) message.id: message,
       };
+      final previousIds = byId.keys.toSet();
       for (final message in m) {
         byId.putIfAbsent(message.id, () => message);
       }
@@ -349,6 +446,13 @@ class _ChatScreenState extends State<ChatScreen> {
             (int.tryParse(a.id) ?? 0).compareTo(int.tryParse(b.id) ?? 0));
       await widget.api.saveMessages(widget.channel, messages);
       serverLoaded = true;
+      if (older) {
+        // Loading history leaves the current read position unchanged.
+      } else if (wasAtBottom) {
+        _updateReadState();
+      } else if (m.any((message) => !previousIds.contains(message.id))) {
+        showNewMessages = true;
+      }
       error = null;
     } catch (e) {
       error = e is ApiException && e.kind == 'server'
@@ -361,14 +465,55 @@ class _ChatScreenState extends State<ChatScreen> {
         loading = false;
         loadingOlder = false;
       });
-      if (mounted && !older && (wasEmpty || wasAtBottom)) {
+      if (mounted && !older && wasAtBottom && wasEmpty) {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (scrollController.hasClients) {
             scrollController.jumpTo(scrollController.position.maxScrollExtent);
+            _markCurrentAsRead();
           }
         });
       }
     }
+  }
+
+  int? get newestMessageId {
+    final ids = messages.map((m) => int.tryParse(m.id)).whereType<int>();
+    return ids.isEmpty ? null : ids.reduce((a, b) => a > b ? a : b);
+  }
+
+  void _updateReadState() {
+    final newest = newestMessageId;
+    if (newest == null) return;
+    if (messages.isEmpty) return;
+    if (!scrollController.hasClients || scrollController.position.extentAfter < 80) {
+      readThroughId = newest;
+      showNewMessages = false;
+      widget.onRead(newest);
+    } else {
+      showNewMessages = true;
+    }
+  }
+
+  void _markCurrentAsRead() {
+    final newest = newestMessageId;
+    if (newest == null) return;
+    readThroughId = newest;
+    showNewMessages = false;
+    widget.onRead(newest);
+    if (mounted) setState(() {});
+  }
+
+  void _onScroll() {
+    if (!scrollController.hasClients) return;
+    _wasAtBottom = scrollController.position.extentAfter < 80;
+    widget.onBottomChanged(_wasAtBottom);
+    if (_wasAtBottom) _markCurrentAsRead();
+  }
+
+  void _showNewest() {
+    if (!scrollController.hasClients) return;
+    scrollController.animateTo(scrollController.position.maxScrollExtent, duration: const Duration(milliseconds: 250), curve: Curves.easeOut);
+    _markCurrentAsRead();
   }
 
   Future<void> send() async {
@@ -505,6 +650,14 @@ class _ChatScreenState extends State<ChatScreen> {
                       child: Text(
                           loadingOlder ? 'Загрузка…' : 'Загрузить предыдущие'),
                     ),
+                  if (showNewMessages || widget.unreadCount > 0)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(vertical: 4),
+                      child: FilledButton.tonal(
+                        onPressed: _showNewest,
+                        child: const Text('Новые сообщения'),
+                      ),
+                    ),
                   Expanded(child: RefreshIndicator(
                       onRefresh: load,
                       child: ListView(
@@ -559,6 +712,7 @@ class _ChatScreenState extends State<ChatScreen> {
   @override
   void dispose() {
     input?.dispose();
+    scrollController.removeListener(_onScroll);
     scrollController.dispose();
     super.dispose();
   }

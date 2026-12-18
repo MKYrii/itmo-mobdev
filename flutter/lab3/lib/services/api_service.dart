@@ -83,8 +83,8 @@ class ApiService {
   Future<http.Response> image(String path, {bool thumbnail = false}) =>
       _getUri(Uri.parse('$baseUrl/${thumbnail ? 'thumb' : 'img'}/$path'));
 
-  Future<List<Message>> messages(String channel, {int? before, bool forward = false}) async {
-    final query = <String, String>{'limit': '20', 'reverse': (!forward).toString()};
+  Future<List<Message>> messages(String channel, {int? before, bool forward = false, int limit = 20}) async {
+    final query = <String, String>{'limit': '${limit.clamp(1, 20)}', 'reverse': (!forward).toString()};
     if (before != null) query['lastKnownId'] = '$before';
     final uri = Uri.parse('$baseUrl/channel/${Uri.encodeComponent(channel)}')
         .replace(queryParameters: query);
@@ -93,6 +93,9 @@ class ApiService {
         .map((e) => Message.fromJson(e))
         .toList();
   }
+
+  Future<List<Message>> newMessages(String channel, int afterId) =>
+      messages(channel, before: afterId, forward: true, limit: 20);
 
   Future<void> send(String channel, String text) async {
     final user = await storage.read(key: 'user');
