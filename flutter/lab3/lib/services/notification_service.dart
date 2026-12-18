@@ -25,11 +25,16 @@ class NotificationService {
   }
 
   Future<bool> get enabled async =>
-      (await SharedPreferences.getInstance()).getBool('notifications_enabled') ?? false;
+      (await SharedPreferences.getInstance()).getBool(
+        'notifications_enabled',
+      ) ??
+      false;
 
   Future<void> requestPermission() async {
     final accepted = await plugin
-        .resolvePlatformSpecificImplementation<AndroidFlutterLocalNotificationsPlugin>()
+        .resolvePlatformSpecificImplementation<
+          AndroidFlutterLocalNotificationsPlugin
+        >()
         ?.requestNotificationsPermission();
     await (await SharedPreferences.getInstance()).setBool(
       'notifications_enabled',
@@ -38,18 +43,18 @@ class NotificationService {
   }
 
   Future<void> show(String channel, int count) => plugin.show(
-        channel.hashCode & 0x7fffffff,
-        channel,
-        count == 1 ? 'Новое сообщение' : '$count новых сообщений',
-        const NotificationDetails(
-          android: AndroidNotificationDetails(
-            'chat_messages',
-            'Сообщения чата',
-            channelDescription: 'Новые сообщения в каналах',
-            importance: Importance.defaultImportance,
-            priority: Priority.defaultPriority,
-          ),
-        ),
-        payload: channel,
-      );
+    channel.hashCode & 0x7fffffff,
+    channel,
+    count == 1 ? 'Новое сообщение' : '$count новых сообщений',
+    const NotificationDetails(
+      android: AndroidNotificationDetails(
+        'chat_messages',
+        'Сообщения чата',
+        channelDescription: 'Новые сообщения в каналах',
+        importance: Importance.defaultImportance,
+        priority: Priority.defaultPriority,
+      ),
+    ),
+    payload: channel,
+  );
 }

@@ -13,8 +13,7 @@ class LoginScreen extends StatefulWidget {
 }
 
 class _LoginScreenState extends State<LoginScreen> {
-  final name = TextEditingController(),
-      password = TextEditingController();
+  final name = TextEditingController(), password = TextEditingController();
   bool busy = false;
   String? error;
 
@@ -26,8 +25,7 @@ class _LoginScreenState extends State<LoginScreen> {
       widget.onSuccess(name.text.trim());
     } catch (e) {
       setState(
-            () =>
-        error = e is ApiException && e.kind == 'auth'
+        () => error = e is ApiException && e.kind == 'auth'
             ? 'Неверный логин или пароль'
             : e is ApiException && e.kind == 'server'
             ? 'Сервис временно недоступен'
@@ -39,46 +37,42 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   @override
-  Widget build(BuildContext c) =>
-      Scaffold(
-        body: Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 380),
-            child: Padding(
-              padding: const EdgeInsets.all(24),
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  const Icon(Icons.forum, size: 64),
-                  Text('Вход', style: TextStyle(fontSize: 28)),
-                  TextField(
-                    controller: name,
-                    decoration: const InputDecoration(labelText: 'Логин'),
-                  ),
-                  TextField(
-                    controller: password,
-                    obscureText: true,
-                    decoration: const InputDecoration(labelText: 'Пароль'),
-                  ),
-                  if (error != null)
-                    Text(
-                      error!,
-                      style: TextStyle(color: Theme
-                          .of(c)
-                          .colorScheme
-                          .error),
-                    ),
-                  const SizedBox(height: 16),
-                  FilledButton(
-                    onPressed: busy ? null : submit,
-                    child: busy
-                        ? const CircularProgressIndicator()
-                        : const Text('Войти'),
-                  ),
-                ],
+  Widget build(BuildContext c) => Scaffold(
+    body: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: Padding(
+          padding: const EdgeInsets.all(24),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.forum, size: 64),
+              Text('Вход', style: TextStyle(fontSize: 28)),
+              TextField(
+                controller: name,
+                decoration: const InputDecoration(labelText: 'Логин'),
               ),
-            ),
+              TextField(
+                controller: password,
+                obscureText: true,
+                decoration: const InputDecoration(labelText: 'Пароль'),
+              ),
+              if (error != null)
+                Text(
+                  error!,
+                  style: TextStyle(color: Theme.of(c).colorScheme.error),
+                ),
+              const SizedBox(height: 16),
+              FilledButton(
+                onPressed: busy ? null : submit,
+                child: busy
+                    ? const CircularProgressIndicator()
+                    : const Text('Войти'),
+              ),
+            ],
           ),
         ),
-      );
+      ),
+    ),
+  );
 }
