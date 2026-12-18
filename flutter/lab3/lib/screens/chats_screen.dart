@@ -8,6 +8,7 @@ import '../services/draft_store.dart';
 import '../models/message.dart';
 import '../widgets/image_screen.dart';
 import '../services/notification_service.dart';
+import '../services/outbox_store.dart';
 
 class ChatsScreen extends StatefulWidget {
   final ApiService api;
@@ -36,6 +37,10 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
   final unreadCounts = <String, int>{};
   final mutedChannels = <String>{};
   final chatAtBottom = <String, bool>{};
+  final outboxStore = OutboxStore();
+  List<OutboxItem> outbox = [];
+  bool outboxRunning = false;
+  final pausedOutboxChannels = <String>{};
   final unreadMessageIds = <String, Set<String>>{};
   String username = '';
 
@@ -56,12 +61,100 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
     pollTimer = Timer.periodic(const Duration(seconds: 30), (_) => _checkNewMessages());
     _enableNotifications();
     _loadChannelState();
+    _loadOutbox();
   }
 
   String _readKey(String channel) => 'read_${username}_$channel';
   String _muteKey(String channel) => 'mute_${username}_$channel';
   String _unreadKey(String channel) => 'unread_${username}_$channel';
   String _unreadIdsKey(String channel) => 'unread_ids_${username}_$channel';
+
+  Future<void> _loadOutbox() async {
+    username = await widget.api.storage.read(key: 'user') ?? '';
+    outbox = await outboxStore.read(username);
+    var changed = false;
+    for (final item in outbox) {
+      if (item.status == 'Отправляется') {
+        item.status = 'Не удалось подтвердить отправку';
+        changed = true;
+      }
+    }
+    if (changed) await outboxStore.save(username, outbox);
+    if (mounted) setState(() {});
+    _flushOutbox();
+  }
+
+  Future<void> _flushOutbox() async {
+    if (outboxRunning || username.isEmpty) return;
+    outboxRunning = true;
+    try {
+      for (final channel in channels.toSet()) {
+        if (pausedOutboxChannels.contains(channel)) continue;
+        final nextIndex = outbox.indexWhere((item) => item.channel == channel);
+        if (nextIndex < 0) continue;
+        final item = outbox[nextIndex];
+        if (item.status == 'Не удалось подтвердить отправку' || item.status == 'Ожидает входа') continue;
+        item.status = 'Отправляется';
+        await outboxStore.save(username, outbox);
+        if (mounted) setState(() {});
+        try {
+          await widget.api.send(item.channel, item.text);
+          outbox.remove(item);
+          await outboxStore.save(username, outbox);
+          chatKeys[item.channel]?.currentState?.load();
+        } catch (e) {
+          if (e is ApiException && e.kind == 'auth') {
+            pausedOutboxChannels.add(channel);
+          }
+          item.status = e is ApiException && e.kind == 'auth'
+              ? 'Ожидает входа'
+              : 'Не удалось подтвердить отправку';
+          await outboxStore.save(username, outbox);
+        }
+      }
+    } finally {
+      outboxRunning = false;
+      if (mounted) setState(() {});
+    }
+  }
+
+  Future<void> _queue(String channel, String text) async {
+    if (username.isEmpty) return;
+    final item = OutboxItem(id: 'outbox-${DateTime.now().microsecondsSinceEpoch}', channel: channel, text: text);
+    outbox.add(item);
+    await outboxStore.save(username, outbox);
+    if (mounted) setState(() {});
+    _flushOutbox();
+  }
+
+  Future<void> _removeOutbox(String id) async {
+    outbox.removeWhere((item) => item.id == id);
+    await outboxStore.save(username, outbox);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _retryOutbox(String id) async {
+    final confirm = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Повторить отправку?'),
+        content: const Text('Сервер мог уже принять сообщение. Повтор может создать дубль.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(context, false), child: const Text('Отмена')),
+          FilledButton(onPressed: () => Navigator.pop(context, true), child: const Text('Повторить')),
+        ],
+      ),
+    );
+    if (confirm != true) return;
+    OutboxItem? item;
+    for (final entry in outbox) { if (entry.id == id) { item = entry; break; } }
+    if (item == null) return;
+    pausedOutboxChannels.remove(item.channel);
+    item.status = 'В очереди';
+    await outboxStore.save(username, outbox);
+    if (mounted) setState(() {});
+    _flushOutbox();
+  }
 
   Future<void> _loadChannelState() async {
     username = await widget.api.storage.read(key: 'user') ?? '';
@@ -163,6 +256,7 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
       }
     } finally {
     polling = false;
+    _flushOutbox();
     }
   }
 
@@ -172,12 +266,14 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
     try {
       channels = await widget.api.channels();
       await _loadChannelState();
+      _flushOutbox();
       if (widget.initialChannel != null && channels.contains(widget.initialChannel)) {
         selected = widget.initialChannel;
       }
       error = null;
       refreshError = null;
       _checkNewMessages();
+      _flushOutbox();
     } catch (e) {
       if (channels.isEmpty) {
         error = e is ApiException && e.kind == 'server'
@@ -195,13 +291,19 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
 
   Future<void> logout() async {
     pollTimer?.cancel();
+    final currentUser = await widget.api.storage.read(key: 'user') ?? username;
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.remove('outbox_$currentUser');
     await widget.api.logout();
     widget.onLogout();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _checkNewMessages();
+    if (state == AppLifecycleState.resumed) {
+      _checkNewMessages();
+      _flushOutbox();
+    }
   }
 
   @override
@@ -303,6 +405,10 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
               onRead: (id) => _markRead(selected!, id),
               unreadCount: unreadCounts[selected!] ?? 0,
               onBottomChanged: (value) => chatAtBottom[selected!] = value,
+              onQueue: (text) => _queue(selected!, text),
+              onRemove: _removeOutbox,
+              onRetry: _retryOutbox,
+              outboxItems: outbox.where((item) => item.channel == selected).toList(),
               onBack: () => setState(() => selected = null),
             ),
           ),
@@ -321,6 +427,10 @@ class _ChatsScreenState extends State<ChatsScreen> with WidgetsBindingObserver {
         onRead: (id) => _markRead(selected!, id),
         unreadCount: unreadCounts[selected!] ?? 0,
         onBottomChanged: (value) => chatAtBottom[selected!] = value,
+        onQueue: (text) => _queue(selected!, text),
+        onRemove: _removeOutbox,
+        onRetry: _retryOutbox,
+        outboxItems: outbox.where((item) => item.channel == selected).toList(),
         onBack: () => setState(() => selected = null),
       ),
     );
@@ -335,6 +445,10 @@ class ChatScreen extends StatefulWidget {
   final ValueChanged<int> onRead;
   final ValueChanged<bool> onBottomChanged;
   final int unreadCount;
+  final Future<void> Function(String) onQueue;
+  final List<OutboxItem> outboxItems;
+  final Future<void> Function(String) onRemove;
+  final Future<void> Function(String) onRetry;
 
   const ChatScreen({
     super.key,
@@ -345,6 +459,10 @@ class ChatScreen extends StatefulWidget {
     required this.onRead,
     required this.onBottomChanged,
     required this.unreadCount,
+    required this.onQueue,
+    required this.outboxItems,
+    required this.onRemove,
+    required this.onRetry,
   });
 
   @override
@@ -369,6 +487,12 @@ class _ChatScreenState extends State<ChatScreen> {
   bool showNewMessages = false;
   bool _wasAtBottom = true;
   bool get isAtBottom => _wasAtBottom;
+
+  Future<void> _editQueued(OutboxItem item) async {
+    if (item.status != 'В очереди') return;
+    if (input != null) input!.text = item.text;
+    await widget.onRemove(item.id);
+  }
 
   @override
   void didUpdateWidget(covariant ChatScreen oldWidget) {
@@ -522,34 +646,10 @@ class _ChatScreenState extends State<ChatScreen> {
         .trim()
         .isEmpty) return;
     final text = input!.text.trim();
-    setState(() => sending = true);
-    final localId = 'local-${DateTime
-        .now()
-        .microsecondsSinceEpoch}';
-    setState(() {
-      sending = true;
-      pending[localId] = 'Отправляется';
-      messages = [
-        ...messages,
-        Message(id: localId, from: user, text: text),
-      ];
-    });
-    try {
-      await widget.api.send(widget.channel, text);
-      pending[localId] = 'Отправлено';
-      if (input!.text == text) {
-        input!.clear();
-        await widget.drafts.clear(user, widget.channel);
-      }
-      messages.removeWhere((m) => m.id == localId);
-      await load();
-    } catch (e) {
-      pending[localId] = 'Не удалось подтвердить отправку';
-      error = e is ApiException && e.kind == 'server'
-          ? 'Сервис временно недоступен. Сообщение могло быть доставлено.'
-          : 'Нет сети или сервер не подтвердил отправку. Текст сохранён; сообщение могло быть доставлено.';
-    } finally {
-      if (mounted) setState(() => sending = false);
+    await widget.onQueue(text);
+    if (input!.text == text) {
+      input!.clear();
+      await widget.drafts.clear(user, widget.channel);
     }
   }
 
@@ -662,7 +762,8 @@ class _ChatScreenState extends State<ChatScreen> {
                       onRefresh: load,
                       child: ListView(
                         controller: scrollController,
-                        children: messages
+                        children: [
+                          ...messages
                             .map(
                               (m) =>
                               ListTile(
@@ -680,6 +781,22 @@ class _ChatScreenState extends State<ChatScreen> {
                               ),
                         )
                             .toList(),
+                          ...widget.outboxItems.map((item) => ListTile(
+                            onTap: item.status == 'Не удалось подтвердить отправку' || item.status == 'Ожидает входа'
+                                ? () { widget.onRetry(item.id); }
+                                : item.status == 'В очереди'
+                                    ? () { _editQueued(item); }
+                                    : null,
+                            title: Text(item.text),
+                            subtitle: Text('${user} · ${item.status}'),
+                            leading: item.status == 'Отправляется'
+                                ? const SizedBox(width: 20, height: 20, child: CircularProgressIndicator(strokeWidth: 2))
+                                : null,
+                            trailing: item.status == 'В очереди' || item.status == 'Не удалось подтвердить отправку' || item.status == 'Ожидает входа'
+                                ? IconButton(icon: const Icon(Icons.delete_outline), onPressed: () { widget.onRemove(item.id); })
+                                : null,
+                          )),
+                        ],
                       )),
                   ),
                 ],
